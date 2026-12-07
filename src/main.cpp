@@ -51,7 +51,9 @@
 #include <ftxui/screen/terminal.hpp>
 
 #include "bibtex.hpp"
+#include "lookup.hpp"
 #include "db.hpp"
+#include "dupes.hpp"
 #include "edit.hpp"
 #include "lists.hpp"
 #include "rolodex.hpp"
@@ -1214,17 +1216,69 @@ struct App {
 
     void add_item() {
         if (!require_papers_mode()) return;
-        fs::path tmp = temp_file("rip-zotero-new-", ".bib", kNewItemTemplate);
-        std::string pdf_input;
+        std::string pdf_input, text;
+        std::vector<std::string> fetched;  // several identifiers: BibTeX for each
+        int failed = 0;
         suspended([&] {
-            run_wait(editor_command(tmp));
+            std::string input = ask("DOI or arXiv ID, a list of them, or a file with one per line "
+                                    "(blank = enter BibTeX by hand): ")
+                                    .value_or("");
+            auto ids = split_identifiers(input);
+            if (ids.size() > 1) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    std::cout << "[" << i + 1 << "/" << ids.size() << "] " << ids[i] << " ... " << std::flush;
+                    std::string error;
+                    if (auto bib = fetch_bibtex(ids[i], error)) {
+                        fetched.push_back(*bib);
+                        std::cout << "ok\n";
+                    } else {
+                        ++failed;
+                        std::cout << error << "\n";
+                    }
+                }
+                if (failed) {
+                    std::cout << "Press Enter to continue." << std::endl;
+                    std::string dummy;
+                    std::getline(std::cin, dummy);
+                }
+                return;
+            }
+            if (ids.size() == 1) {
+                std::cout << "Looking up..." << std::endl;
+                std::string error;
+                if (auto bib = fetch_bibtex(ids[0], error)) {
+                    text = *bib;
+                } else {
+                    std::cout << error << "\nPress Enter to enter it by hand." << std::endl;
+                    std::string dummy;
+                    std::getline(std::cin, dummy);
+                }
+            }
+            if (text.empty()) {
+                fs::path tmp = temp_file("rip-zotero-new-", ".bib", kNewItemTemplate);
+                run_wait(editor_command(tmp));
+                text = read_file(tmp);
+                std::error_code ec;
+                fs::remove(tmp, ec);
+            }
             pdf_input = ask("PDF file or directory (blank to skip, 'def' = latest ~/Downloads PDF, a directory "
                             "attaches every PDF inside): ")
                             .value_or("");
         });
-        std::string text = read_file(tmp);
         std::error_code ec;
-        fs::remove(tmp, ec);
+
+        if (!fetched.empty() || failed) {
+            int added = 0;
+            for (const auto& bib : fetched) {
+                Changes f = parse_bibtex(bib);
+                if (f[0].second.empty()) { ++failed; continue; }
+                create_item(f);
+                ++added;
+            }
+            reload("Added " + std::to_string(added) + " paper(s)" +
+                   (failed ? ", " + std::to_string(failed) + " failed" : "") + " — attach PDFs with 'p'");
+            return;
+        }
 
         Changes fields = parse_bibtex(text);
         std::string title = fields[0].second;
@@ -1345,6 +1399,150 @@ struct App {
         std::string title = it->title;
         ::delete_item(it->id);
         reload("Deleted: " + title);
+    }
+
+    // ----- Duplicates -----
+    // Fold everything useful from the copies being removed into the keeper
+    // (empty fields, tags, projects, the reading-queue star, a missing PDF),
+    // then delete the copies.
+    void merge_duplicates(const Item& keeper, const std::vector<Item>& extras) {
+        Changes changes;
+        std::set<std::string> tags;
+        for (const auto& t : tag_list(keeper.tags)) tags.insert(t);
+        std::set<std::string> have_projects;
+        for (const auto& p : projects_for_item(keeper.id)) have_projects.insert(p);
+        bool has_pdf = keeper.has_pdf(), to_read = keeper.to_read;
+        std::set<std::string> filled;
+
+        for (const Item& d : extras) {
+            for (const auto& t : tag_list(d.tags)) tags.insert(t);
+            for (const auto& col : kItemColumns) {
+                if (col == "tags" || col == "pdf_path") continue;
+                const std::string* mine = keeper.field(col);
+                const std::string* theirs = d.field(col);
+                if (mine && theirs && mine->empty() && !theirs->empty() && filled.insert(col).second)
+                    changes.emplace_back(col, *theirs);
+            }
+            for (const auto& p : projects_for_item(d.id))
+                if (have_projects.insert(p).second) toggle_project_item(p, keeper.id);
+            if (d.to_read) to_read = true;
+            if (!has_pdf && d.has_pdf()) {
+                fs::path dest = save_pdf(keeper.id, d.pdf_path);
+                changes.emplace_back("pdf_path", dest.string());
+                has_pdf = true;
+            }
+        }
+        std::string merged_tags = join(std::vector<std::string>(tags.begin(), tags.end()), "; ");
+        if (merged_tags != keeper.tags) changes.emplace_back("tags", merged_tags);
+        if (to_read && !keeper.to_read) changes.emplace_back("to_read", "1");
+        if (!changes.empty()) update_item_fields(keeper.id, changes);
+        for (const Item& d : extras) ::delete_item(d.id);
+    }
+
+    static void print_dup_group(const std::vector<Item>& copies, const std::string& reason) {
+        std::cout << "\n  (" << reason << ")\n";
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const Item& c = copies[i];
+            std::vector<std::string> bits;
+            bits.push_back(condensed_authors(c));
+            if (std::string d = display_date(c.date); !d.empty()) bits.push_back(d);
+            if (!c.doi.empty()) bits.push_back("doi " + c.doi);
+            bits.push_back(c.has_pdf() ? "PDF" : "no PDF");
+            if (!c.tags.empty()) bits.push_back("tags: " + c.tags);
+            if (c.to_read) bits.push_back("queued");
+            if (!c.date_added.empty()) bits.push_back("added " + cp_slice(c.date_added, 0, 10));
+            std::cout << "  " << i + 1 << ". " << truncate(c.title, 90) << (i == 0 ? "   <- suggested keep" : "") << "\n"
+                      << "     " << join(bits, " · ") << "\n";
+        }
+    }
+
+    void find_duplicate_items() {
+        if (!require_papers_mode()) return;
+        auto groups = find_duplicates(items);
+        if (groups.empty()) return notify("No duplicates found in " + std::to_string(items.size()) + " papers");
+
+        // Work on copies: the library is reloaded afterwards.
+        std::vector<std::vector<Item>> copies;
+        std::vector<std::string> reasons;
+        size_t extra_count = 0;
+        for (const auto& g : groups) {
+            std::vector<Item> c;
+            for (int i : g.items) c.push_back(items[i]);
+            extra_count += c.size() - 1;
+            copies.push_back(std::move(c));
+            reasons.push_back(g.reason);
+        }
+
+        size_t removed = 0, groups_done = 0;
+        suspended([&] {
+            std::cout << "\nFound " << groups.size() << " duplicate group" << (groups.size() == 1 ? "" : "s") << " ("
+                      << extra_count << " extra cop" << (extra_count == 1 ? "y" : "ies") << ") in " << items.size()
+                      << " papers.\n";
+            std::string mode;
+            while (true) {
+                mode = lower(ask("\n[a] remove all extras (keep the suggested copy of each)\n"
+                                 "[o] review one by one\n"
+                                 "[l] list them\n"
+                                 "[q] cancel\n> ")
+                                 .value_or("q"));
+                if (mode == "l") {
+                    for (size_t g = 0; g < copies.size(); ++g) {
+                        std::cout << "\nGroup " << g + 1 << "/" << copies.size();
+                        print_dup_group(copies[g], reasons[g]);
+                    }
+                    continue;
+                }
+                if (mode == "a" || mode == "o" || mode == "q" || mode.empty()) break;
+            }
+
+            if (mode == "a") {
+                std::cout << "\nThis deletes " << extra_count
+                          << " papers (and their PDFs) permanently. Tags, projects, queue stars, missing fields\n"
+                             "and a missing PDF are merged into the copy that's kept.\n";
+                if (lower(ask("Remove them all? [y/N] ").value_or("")) != "y") return;
+                for (auto& c : copies) {
+                    Item keeper = c[0];
+                    std::vector<Item> extras(c.begin() + 1, c.end());
+                    merge_duplicates(keeper, extras);
+                    removed += extras.size();
+                    ++groups_done;
+                }
+            } else if (mode == "o") {
+                for (size_t g = 0; g < copies.size(); ++g) {
+                    auto& c = copies[g];
+                    std::cout << "\n--- Group " << g + 1 << "/" << copies.size() << " ---";
+                    print_dup_group(c, reasons[g]);
+                    bool stop = false, handled = false;
+                    while (!handled) {
+                        std::string a = lower(ask("\nKeep which? [Enter = 1 (suggested), 2.. = that copy, "
+                                                  "n = keep all, s = skip, q = stop] ")
+                                                  .value_or("q"));
+                        if (a == "q") { stop = true; break; }
+                        if (a == "s" || a == "n") { handled = true; break; }
+                        size_t k = 0;
+                        if (a.empty()) k = 1;
+                        else if (a.find_first_not_of("0123456789") == std::string::npos) k = std::stoul(a);
+                        if (k < 1 || k > c.size()) {
+                            std::cout << "Enter a number from 1 to " << c.size() << ", n, s or q.\n";
+                            continue;
+                        }
+                        Item keeper = c[k - 1];
+                        std::vector<Item> extras;
+                        for (size_t i = 0; i < c.size(); ++i)
+                            if (i != k - 1) extras.push_back(c[i]);
+                        merge_duplicates(keeper, extras);
+                        removed += extras.size();
+                        ++groups_done;
+                        std::cout << "Kept " << k << ", removed " << extras.size() << ".\n";
+                        handled = true;
+                    }
+                    if (stop) break;
+                }
+            }
+        });
+        reload(removed ? "Removed " + std::to_string(removed) + " duplicate" + (removed == 1 ? "" : "s") + " from " +
+                             std::to_string(groups_done) + " group" + (groups_done == 1 ? "" : "s")
+                       : "No duplicates removed");
     }
 
     void toggle_read() {
@@ -1776,6 +1974,7 @@ struct App {
         else if (c == "a") papers_only([&] { add_item(); });
         else if (c == "p") papers_only([&] { add_pdf(); });
         else if (c == "d") papers_only([&] { delete_item(); });
+        else if (c == "D") papers_only([&] { find_duplicate_items(); });
         else if (c == "m") papers_only([&] { open_name_picker(Picker::Project); });
         else if (c == "t") papers_only([&] { open_name_picker(Picker::Tag); });
         else if (c == "c") papers_only([&] { show_paper_authors(); });
@@ -2127,12 +2326,16 @@ struct App {
 
 #Items
   e               Edit item (opens $EDITOR)
-  a               Add item from BibTeX
+  a               Add item by DOI / arXiv ID (blank = paste BibTeX
+                  by hand in $EDITOR). Also takes a list of IDs, or a
+                  file with one per line (those get no PDFs; use 'p').
                   (point the PDF prompt at a directory to attach every
                   PDF inside)
   p               Attach an additional PDF to an item
                   (point it at a directory to attach every PDF inside)
   d               Delete item
+  D               Find duplicates: remove all extras, or review them
+                  one by one (merges tags, projects and PDFs)
   m               Add/remove item from one or more projects — opens a
                   picker (type to filter, Enter to jump to the list,
                   j/k to move, Space/Enter to mark, / to search for

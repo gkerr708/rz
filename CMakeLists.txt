@@ -28,8 +28,10 @@ add_executable(rz
     src/main.cpp
     src/bibtex.cpp
     src/db.cpp
+    src/dupes.cpp
     src/edit.cpp
     src/lists.cpp
+    src/lookup.cpp
     src/rolodex.cpp
     src/text.cpp
     src/util.cpp

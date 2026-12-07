@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,8 @@ void copy_file_with_times(const fs::path& from, const fs::path& to);
 // --- other programs ---
 // Run and wait, sharing this terminal (for $EDITOR). Returns the exit code.
 int run_wait(const std::vector<std::string>& argv, const fs::path& cwd = {});
+// Run and return its stdout, or nullopt if it can't start or exits non-zero.
+std::optional<std::string> run_capture(const std::vector<std::string>& argv);
 // Start a GUI program (zathura, the browser) that outlives us, output hidden.
 void spawn_detached(const std::vector<std::string>& argv);
 // Collect finished detached programs so they don't linger as zombies.

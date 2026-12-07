@@ -56,6 +56,15 @@ static std::map<std::string, std::string> raw_fields(const std::string& text) {
     return fields;
 }
 
+// "Jane Q. Smith" -> "Smith, Jane Q." (doi.org gives first-last names). Names
+// that already have a comma, or are one word or {braced}, are left alone.
+static std::string first_last_to_last_first(const std::string& name) {
+    if (name.find(',') != std::string::npos || name.front() == '{') return name;
+    auto space = name.rfind(' ');
+    if (space == std::string::npos) return name;
+    return name.substr(space + 1) + ", " + name.substr(0, space);
+}
+
 Changes parse_bibtex(const std::string& text) {
     std::smatch m;
     static const std::regex type_re(R"(@(\w+)\s*\{)");
@@ -71,7 +80,7 @@ Changes parse_bibtex(const std::string& text) {
         static const std::regex and_re(R"(\s+and\s+)");
         std::vector<std::string> parts;
         for (auto it = std::sregex_token_iterator(a.begin(), a.end(), and_re, -1); it != std::sregex_token_iterator(); ++it)
-            if (std::string p = trim(it->str()); !p.empty()) parts.push_back(p);
+            if (std::string p = trim(it->str()); !p.empty()) parts.push_back(first_last_to_last_first(p));
         authors = join(parts, "; ");
     }
     auto type = kEntryTypes.find(entry_type);
